@@ -12,7 +12,6 @@ classifiers = [
 ]
 
 dependencies = [
-    "maturin==1.5.1",
     "numpy==1.26.2",
     "jupyter",
     "configobj",
