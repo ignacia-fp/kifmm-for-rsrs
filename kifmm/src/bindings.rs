@@ -8975,7 +8975,9 @@ pub mod api {
         assert!(!evaluator.is_null());
         let fmm = unsafe { (*evaluator).data as *mut ModifiedHelmholtzFmm };
         Box::into_raw(Box::new(Potential {
-            len: unsafe { (*fmm).potentials.len() },
+            // Potential lengths in the C API count primitive real scalars.
+            // Each c64 value occupies two consecutive f64 entries.
+            len: unsafe { (*fmm).potentials.len() * 2 },
             data: unsafe { (*fmm).potentials.as_ptr() as *const c_void },
             scalar: ScalarType::C64,
         }))
