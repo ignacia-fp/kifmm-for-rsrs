@@ -41,6 +41,12 @@ pub mod types {
         pub data: *mut c_void,
     }
 
+    /// Opaque complex modified-Helmholtz FFT evaluator.
+    #[repr(C)]
+    pub struct ModifiedHelmholtzEvaluator {
+        pub data: *mut c_void,
+    }
+
     impl FmmEvaluator {
         /// Get the static FMM type
         pub fn get_ctype(&self) -> FmmCType {
@@ -491,11 +497,13 @@ pub mod constructors {
     use green_kernels::{helmholtz_3d::Helmholtz3dKernel, types::GreenKernelEvalType};
 
     use crate::{
-        BlasFieldTranslationIa, BlasFieldTranslationSaRcmp, FftFieldTranslation, FmmSvdMode,
+        modified_helmholtz::ModifiedHelmholtz3dComplexKernel, BlasFieldTranslationIa,
+        BlasFieldTranslationSaRcmp, FftFieldTranslation, FmmSvdMode,
     };
 
     use super::{
-        c32, c64, FmmCType, FmmEvaluator, FmmTranslationCType, Laplace3dKernel, SingleNodeBuilder,
+        c32, c64, FmmCType, FmmEvaluator, FmmTranslationCType, Laplace3dKernel,
+        ModifiedHelmholtzEvaluator, SingleNodeBuilder,
     };
 
     /// Constructor for F32 Laplace FMM with BLAS based M2L translations compressed
@@ -1750,6 +1758,68 @@ pub mod constructors {
             ctype: FmmCType::Helmholtz64,
             ctranslation_type: FmmTranslationCType::Fft,
         };
+
+        Box::into_raw(Box::new(evaluator))
+    }
+
+    /// Construct an F64 modified Helmholtz FMM with FFT M2L translations.
+    ///
+    /// The scalar type remains complex so complex Bempp coefficient vectors can be
+    /// evaluated directly, while the kernel values themselves have zero imaginary part.
+    #[no_mangle]
+    pub unsafe extern "C" fn modified_helmholtz_fft_f64_alloc(
+        timed: bool,
+        expansion_order: *const usize,
+        n_expansion_order: usize,
+        eval_type: bool,
+        omega: f64,
+        sources: *const c_void,
+        n_sources: usize,
+        targets: *const c_void,
+        n_targets: usize,
+        charges: *const c_void,
+        n_charges: usize,
+        prune_empty: bool,
+        n_crit: u64,
+        depth: u64,
+        block_size: usize,
+    ) -> *mut ModifiedHelmholtzEvaluator {
+        let eval_type = if eval_type {
+            GreenKernelEvalType::Value
+        } else {
+            GreenKernelEvalType::ValueDeriv
+        };
+
+        let sources = unsafe { std::slice::from_raw_parts(sources as *const f64, n_sources) };
+        let targets = unsafe { std::slice::from_raw_parts(targets as *const f64, n_targets) };
+        let charges = unsafe { std::slice::from_raw_parts(charges as *const c64, n_charges) };
+        let expansion_order =
+            unsafe { std::slice::from_raw_parts(expansion_order, n_expansion_order) };
+        let n_crit = if n_crit > 0 { Some(n_crit) } else { None };
+        let depth = if depth > 0 { Some(depth) } else { None };
+        let block_size = if block_size > 0 {
+            Some(block_size)
+        } else {
+            None
+        };
+
+        let fmm = SingleNodeBuilder::new(timed)
+            .tree(sources, targets, n_crit, depth, prune_empty)
+            .unwrap()
+            .parameters(
+                charges,
+                expansion_order,
+                ModifiedHelmholtz3dComplexKernel::new(omega),
+                eval_type,
+                FftFieldTranslation::new(block_size),
+                None,
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let data = Box::into_raw(Box::new(fmm)) as *mut c_void;
+        let evaluator = ModifiedHelmholtzEvaluator { data };
 
         Box::into_raw(Box::new(evaluator))
     }
@@ -8852,6 +8922,7 @@ pub mod api {
     use crate::{
         bindings::{CommunicationEntry, FmmOperatorEntry, MetadataEntry, MetadataTimes},
         fmm::types::FmmEvalType,
+        modified_helmholtz::ModifiedHelmholtz3dComplexKernel,
         traits::{
             fmm::{ChargeHandler, DataAccess},
             tree::{FmmTreeNode, SingleFmmTree, SingleTree, TreeNode},
@@ -8863,8 +8934,75 @@ pub mod api {
     use super::{
         c32, c64, BlasFieldTranslationSaRcmp, CommunicationTimes, Coordinates, Expansion, FmmCType,
         FmmEvaluator, FmmOperatorTimes, FmmTranslationCType, GlobalIndices, Laplace3dKernel,
-        MortonKeys, Potential, Potentials, ScalarType,
+        ModifiedHelmholtzEvaluator, MortonKeys, Potential, Potentials, ScalarType,
     };
+
+    type ModifiedHelmholtzFmm =
+        KiFmm<c64, ModifiedHelmholtz3dComplexKernel<c64>, FftFieldTranslation<c64>>;
+
+    #[no_mangle]
+    pub unsafe extern "C" fn modified_helmholtz_evaluate(
+        evaluator: *mut ModifiedHelmholtzEvaluator,
+    ) {
+        assert!(!evaluator.is_null());
+        let fmm = unsafe { (*evaluator).data as *mut ModifiedHelmholtzFmm };
+        let _ = unsafe { (*fmm).evaluate() };
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn modified_helmholtz_clear(evaluator: *mut ModifiedHelmholtzEvaluator) {
+        assert!(!evaluator.is_null());
+        let fmm = unsafe { (*evaluator).data as *mut ModifiedHelmholtzFmm };
+        unsafe { (*fmm).clear().unwrap() };
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn modified_helmholtz_attach_charges_unordered(
+        evaluator: *mut ModifiedHelmholtzEvaluator,
+        charges: *const c_void,
+        n_charges: usize,
+    ) {
+        assert!(!evaluator.is_null());
+        let fmm = unsafe { (*evaluator).data as *mut ModifiedHelmholtzFmm };
+        let charges = unsafe { std::slice::from_raw_parts(charges as *const c64, n_charges) };
+        unsafe { (*fmm).attach_charges_unordered(charges).unwrap() };
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn modified_helmholtz_all_potentials(
+        evaluator: *mut ModifiedHelmholtzEvaluator,
+    ) -> *mut Potential {
+        assert!(!evaluator.is_null());
+        let fmm = unsafe { (*evaluator).data as *mut ModifiedHelmholtzFmm };
+        Box::into_raw(Box::new(Potential {
+            len: unsafe { (*fmm).potentials.len() },
+            data: unsafe { (*fmm).potentials.as_ptr() as *const c_void },
+            scalar: ScalarType::C64,
+        }))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn modified_helmholtz_global_indices_target_tree(
+        evaluator: *mut ModifiedHelmholtzEvaluator,
+    ) -> *mut GlobalIndices {
+        assert!(!evaluator.is_null());
+        let fmm = unsafe { (*evaluator).data as *mut ModifiedHelmholtzFmm };
+        Box::into_raw(Box::new(GlobalIndices {
+            len: unsafe { (*fmm).tree.target_tree.global_indices.len() },
+            data: unsafe { (*fmm).tree.target_tree.global_indices.as_ptr() as *const c_void },
+        }))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn modified_helmholtz_free_evaluator(
+        evaluator: *mut ModifiedHelmholtzEvaluator,
+    ) {
+        if evaluator.is_null() {
+            return;
+        }
+        let evaluator = unsafe { Box::from_raw(evaluator) };
+        unsafe { drop(Box::from_raw(evaluator.data as *mut ModifiedHelmholtzFmm)) };
+    }
 
     /// Get the communication runtimes
     ///

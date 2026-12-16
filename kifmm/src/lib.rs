@@ -80,6 +80,7 @@
 pub mod fftw;
 pub mod fmm;
 pub mod linalg;
+pub mod modified_helmholtz;
 #[cfg(feature = "mpi")]
 pub mod sorting;
 pub mod traits;

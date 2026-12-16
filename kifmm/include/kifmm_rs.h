@@ -151,6 +151,13 @@ typedef struct FmmEvaluatorMPI {
 } FmmEvaluatorMPI;
 
 /**
+ * Opaque complex modified-Helmholtz FFT evaluator.
+ */
+typedef struct ModifiedHelmholtzEvaluator {
+  void *data;
+} ModifiedHelmholtzEvaluator;
+
+/**
  * C compatible struct for timing
  */
 typedef struct OperatorTime {
@@ -947,6 +954,28 @@ struct FmmEvaluator *helmholtz_fft_f64_alloc(bool timed,
                                              uint64_t n_crit,
                                              uint64_t depth,
                                              uintptr_t block_size);
+
+/**
+ * Construct an F64 modified Helmholtz FMM with FFT M2L translations.
+ *
+ * The scalar type remains complex so complex Bempp coefficient vectors can be
+ * evaluated directly, while the kernel values themselves have zero imaginary part.
+ */
+struct ModifiedHelmholtzEvaluator *modified_helmholtz_fft_f64_alloc(bool timed,
+                                                                    const uintptr_t *expansion_order,
+                                                                    uintptr_t n_expansion_order,
+                                                                    bool eval_type,
+                                                                    double omega,
+                                                                    const void *sources,
+                                                                    uintptr_t n_sources,
+                                                                    const void *targets,
+                                                                    uintptr_t n_targets,
+                                                                    const void *charges,
+                                                                    uintptr_t n_charges,
+                                                                    bool prune_empty,
+                                                                    uint64_t n_crit,
+                                                                    uint64_t depth,
+                                                                    uintptr_t block_size);
 
 /**
  * Constructor for F32 Laplace FMM with BLAS based M2L translations compressed
@@ -1978,6 +2007,20 @@ void evaluate_kernel_mt_mpi(struct FmmEvaluatorMPI *fmm,
                             uintptr_t n_charges,
                             void *result,
                             uintptr_t nresult);
+
+void modified_helmholtz_evaluate(struct ModifiedHelmholtzEvaluator *evaluator);
+
+void modified_helmholtz_clear(struct ModifiedHelmholtzEvaluator *evaluator);
+
+void modified_helmholtz_attach_charges_unordered(struct ModifiedHelmholtzEvaluator *evaluator,
+                                                 const void *charges,
+                                                 uintptr_t n_charges);
+
+struct Potential *modified_helmholtz_all_potentials(struct ModifiedHelmholtzEvaluator *evaluator);
+
+struct GlobalIndices *modified_helmholtz_global_indices_target_tree(struct ModifiedHelmholtzEvaluator *evaluator);
+
+void modified_helmholtz_free_evaluator(struct ModifiedHelmholtzEvaluator *evaluator);
 
 /**
  * Get the communication runtimes

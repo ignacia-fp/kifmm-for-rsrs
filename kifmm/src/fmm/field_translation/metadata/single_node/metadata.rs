@@ -5,6 +5,7 @@ use green_kernels::{
 };
 use rlst::{rlst_dynamic_array3, Array, BaseArray, RawAccessMut, RlstScalar, VectorContainer};
 
+use crate::modified_helmholtz::ModifiedHelmholtz3dComplexKernel;
 use crate::{
     fmm::{
         constants::DEFAULT_M2L_FFT_BLOCK_SIZE,
@@ -214,6 +215,50 @@ where
         } else {
             0
         }
+    }
+
+    fn displacement_index(&self, level: u64) -> usize {
+        (level - 2) as usize
+    }
+}
+
+impl<Scalar, FieldTranslation> MetadataAccess
+    for KiFmm<Scalar, ModifiedHelmholtz3dComplexKernel<Scalar>, FieldTranslation>
+where
+    Scalar: RlstScalar<Complex = Scalar> + Default,
+    FieldTranslation: FieldTranslationTrait + Send + Sync,
+    <Scalar as RlstScalar>::Real: Default,
+{
+    fn fft_map_index(&self, level: u64) -> usize {
+        if self.variable_expansion_order {
+            (level - 2) as usize
+        } else {
+            0
+        }
+    }
+
+    fn expansion_index(&self, level: u64) -> usize {
+        if self.variable_expansion_order {
+            level as usize
+        } else {
+            0
+        }
+    }
+
+    fn c2e_operator_index(&self, level: u64) -> usize {
+        level as usize
+    }
+
+    fn m2m_operator_index(&self, level: u64) -> usize {
+        (level - 1) as usize
+    }
+
+    fn l2l_operator_index(&self, level: u64) -> usize {
+        (level - 1) as usize
+    }
+
+    fn m2l_operator_index(&self, level: u64) -> usize {
+        (level - 2) as usize
     }
 
     fn displacement_index(&self, level: u64) -> usize {

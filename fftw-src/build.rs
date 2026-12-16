@@ -47,15 +47,21 @@ fn extract_unix_archive(archive_path: &PathBuf) -> Result<String, Box<dyn std::e
 
 /// Build FFTW library
 fn build_fftw(src_dir: &Path, out_dir: &Path, flags: &[&str]) {
-    run(
-        Command::new(canonicalize(src_dir.join("configure")).unwrap())
-            .arg("--with-pic")
-            .arg("--enable-static")
-            .arg("--disable-doc")
-            .arg(format!("--prefix={}", out_dir.display()))
-            .args(flags)
-            .current_dir(src_dir),
-    );
+    let mut configure = Command::new(canonicalize(src_dir.join("configure")).unwrap());
+    configure
+        .arg("--with-pic")
+        .arg("--enable-static")
+        .arg("--disable-doc")
+        .arg(format!("--prefix={}", out_dir.display()))
+        .args(flags)
+        .current_dir(src_dir);
+
+    // Some macOS configure environments omit these package string macros.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        configure.env("CPPFLAGS", "-DPACKAGE=\\\"fftw\\\" -DVERSION=\\\"3.3.9\\\"");
+    }
+
+    run(&mut configure);
 
     run(Command::new("make")
         .arg(format!("-j{}", var("NUM_JOBS").unwrap()))
