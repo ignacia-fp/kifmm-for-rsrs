@@ -33,7 +33,8 @@ git clone --branch codex/fmm-performance-linux git@github.com:ignacia-fp/kifmm-f
 git clone --branch codex/fmm-performance-linux git@github.com:ignacia-fp/bempp-cl-wp2.git bempp-cl-wp2
 git clone https://github.com/skailasa/green-kernels.git
 git -C green-kernels checkout ed83120e5e74972fb0f21593b1f8f5047b6eefac
-cd kifmm-for-rsrs
+git clone --recurse-submodules -b paper-reproduction git@github.com:ignacia-fp/rsrs-exps.git
+# Open Codex in this parent workspace, not only one repository.
 codex
 ```
 
@@ -44,6 +45,7 @@ Python and a recent Rust toolchain. Do not use macOS or Irene-specific module
 commands on Linux. Start with an AVX2-capable release build and SLEEF enabled:
 
 ```sh
+cd kifmm-for-rsrs
 RUSTFLAGS='-C target-cpu=native' cargo build --release -p kifmm \
   --features mpi,rlst/openblas,rlst/disable_system_blas_lapack,rlst/sleef
 ```
@@ -52,8 +54,12 @@ The online RLST build fetches SLEEF 3.6.1; the Irene installation script
 documents how we supplied the pinned source offline. Verify the actual build
 flags and symbols. Keep separate baseline and experimental library paths.
 Use `BEMPP_KIFMM_LIBRARY=/absolute/path/to/libkifmm.so` when benchmarking Bempp.
-For RSRS, inspect its currently installed backend interface before switching
-libraries; keep a known-good baseline. Do not assume every ABI is identical.
+For RSRS, use `paper-reproduction` and retain its original pinned submodules:
+KiFMM `69dd5fe`, Bempp `2eec19f`, ExaFMM `78b7d56`. Inspect its installed backend
+interface before switching libraries; keep a known-good baseline and a separate
+optimized library. Do not assume every ABI is identical. Test the actual RSRS
+workloads using their own accuracy/threading settings, along with the pollution
+benchmarks, so the shared KiFMM improvements benefit both projects.
 
 ## Benchmarks and next work
 
