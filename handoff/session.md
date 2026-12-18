@@ -13,6 +13,7 @@ The user confirmed the intended GitHub destinations. Both KiFMM branches and the
 - `git@github.com:ignacia-fp/kifmm-for-rsrs.git`
 - `git@github.com:ignacia-fp/bempp-cl-wp2.git`
 - `git@github.com:ignacia-fp/pollution-exps.git`
+- `git@github.com:ignacia-fp/rsrs-exps.git` (branch `paper-reproduction`).
 
 KiFMM branch `codex/modified-helmholtz-kifmm` at `71ced11` is already pushed. Two new branches were committed in `/private/tmp/kifmm-linux-handoff` and pushed:
 
@@ -30,11 +31,25 @@ git clone --branch codex/fmm-performance-linux \
   git@github.com:ignacia-fp/bempp-cl-wp2.git bempp-cl-wp2
 git clone https://github.com/skailasa/green-kernels.git
 git -C green-kernels checkout ed83120e5e74972fb0f21593b1f8f5047b6eefac
-cd kifmm-for-rsrs
+git clone --recurse-submodules -b paper-reproduction \
+  git@github.com:ignacia-fp/rsrs-exps.git
+# Open Codex in the parent directory containing all four checkouts.
 codex
 ```
 
 Green-kernels is a sibling checkout, pinned at the upstream commit above; no custom green-kernels source changes were needed for the modified Helmholtz kernel, which is implemented in KiFMM. RLST pinned to `33bd9a6339f2aa60076b74b6ed020473a81b1eb6`. SLEEF 3.6.1 commit `6ee14bcae5fe92c2ff8b000d5a01102dab08d774`. Bempp high-order fork branch `codex/fmm-performance-linux` includes MPI integration through commit `13577f9`, based on `a0ab1fb`; the patch is also in `kifmm-mpi/bempp-distributed-sik.patch`. Keep P3/P4 and quadrature safeguards. Do not assume the RSRS and Bempp C ABI wrappers are identical; check integration before switching.
+
+## RSRS integration on Linux
+
+The RSRS checkout is `/Users/mibfp20/UCL/WIP/rsrs-exps` on the Mac, with remote `git@github.com:ignacia-fp/rsrs-exps.git` and current clean branch `paper-reproduction`. Its baseline submodule commits at handoff are:
+
+| Submodule | Commit |
+|---|---|
+| `external/kifmm-for-rsrs` | `69dd5fe3ea37dac8dc6d13a3d829565be787af6b` |
+| `external/bempp-cl` | `2eec19f9bd009e49ce81e6cc048bb9928d06014a` |
+| `external/exafmm-t` | `78b7d56f988b3843ba502faf4ac60b0c013aa206` |
+
+Keep these pinned submodules untouched for the original RSRS benchmark. Use the separately built optimized KiFMM library for a second run, checking RSRS library selection/environment and the exported ABI before substitution. Do not overwrite the baseline library or change the RSRS submodule commits merely to test optimizations. Use the parent Linux workspace (`~/work/fmm-performance`) containing `kifmm-for-rsrs`, `green-kernels`, `bempp-cl-wp2`, and `rsrs-exps` when opening Codex. This enables side-by-side validation on real RSRS and pollution workloads with a single shared FMM implementation. Run RSRS accuracy, factorization/application timings, memory, and native FMM microbenchmarks; preserve its own threading and accuracy settings when comparing original versus optimized libraries. The pollution experiments may use different thread policies (notably BLAS threading) from RSRS.
 
 ## Key findings and results
 
