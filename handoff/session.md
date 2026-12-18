@@ -20,7 +20,7 @@ KiFMM branch `codex/modified-helmholtz-kifmm` at `71ced11` is already pushed. Tw
 | Branch | Commit | Status |
 |---|---|---|
 | `codex/fmm-performance-linux` | `6298c274f8d602d5a369edc3b8ebb2c6edadabdb` | Ported MPI Helmholtz/Yukawa, L2L batching, optional balancing; branch build to verify |
-| `codex/fmm-m2l-experimental` | `3bebea1cb52d1d79b62168edd641b8665bb6c7e1` | Experimental M2L optimisation; Irene build/tests pending |
+| `codex/fmm-m2l-experimental` | `3bebea1cb52d1d79b62168edd641b8665bb6c7e1` | Experimental M2L optimisation; Irene build and large sampled-accuracy test passed |
 
 Clone on Linux (the Git bundle is also available as a local fallback):
 
@@ -71,7 +71,23 @@ SLEEF enabled vectorised sine/cosine/exp in RLST; previously scalar fallback. Po
 
 ### M2L work
 
-Experimental changes in `kifmm-mpi/optimise_serial_m2l.py`: more parallel FFT source chunks, direct scatter from FFT output to frequency layout, skip padded nonexistent source-parent signals, avoid repeated displacement-list locks, print per-level phase timing. Runtime switch `KIFMM_M2L_BASELINE=1` selects old route within experimental library; `KIFMM_M2L_PROFILE=1` prints phase diagnostics. Pairwise SIMD batching similar to ExaFMM is still unimplemented; validate existing changes first. Investigate empty boxes, cache locality, repeated allocations, FFT planning and per-frequency 8x8 kernel scheduling. Native Linux allows `perf` and no Docker x86 emulation. Test Laplace/Helmholtz on RSRS clouds and modified Helmholtz for regularised Neumann, with matched accuracy rather than identical expansion order.
+Experimental changes in `kifmm-mpi/optimise_serial_m2l.py`: more parallel FFT source chunks, direct scatter from FFT output to frequency layout, skip padded nonexistent source-parent signals, avoid repeated displacement-list locks, print per-level phase timing. Runtime switch `KIFMM_M2L_BASELINE=1` selects old route within experimental library; `KIFMM_M2L_PROFILE=1` prints phase diagnostics. Pairwise SIMD batching similar to ExaFMM is still unimplemented. The serial optimisation (not MPI M2L) now has an Irene validation result; see below. Native Linux allows `perf` and no Docker x86 emulation. Test Laplace/Helmholtz on RSRS clouds and modified Helmholtz for regularised Neumann, with matched accuracy rather than identical expansion order.
+
+Completed large native Helmholtz profile: k=50, 299,104 source/target points, order 16, 32 threads, warmed repeat 1. KiFMM SLEEF ncrit=100, ExaFMM ncrit=400:
+
+| Pass | KiFMM baseline (s) | KiFMM optimized (s) | ExaFMM (s) |
+|---|---:|---:|---:|
+| P2M | 3.035 | 3.010 | 2.055 |
+| M2M | 0.386 | 0.385 | 1.853 |
+| M2L | 25.571 | 20.971 | 4.238 |
+| L2L | 0.489 | 0.671 | 1.670 |
+| L2P | 3.197 | 3.226 | 1.660 |
+| P2P | 6.751 | 6.645 | 1.369 |
+| Total | 39.436 | 34.914 | 12.987 |
+
+M2L speedup 1.22x, total 1.13x; repeat 2 gives 39.431 vs 34.702 s. Baseline and optimized sampled relative potential/gradient errors are identical (2.127e-7 / 1.182e-8); ExaFMM errors 1.895e-6 / 1.088e-7. This is matched order, not exactly matched accuracy, and sampled accuracy is not a full-vector parity test. ExaFMM remains 2.69x faster overall. KiFMM tree: depth 4, 4,681 boxes, 4,096 leaves (1,493 occupied), 842.8M reconstructed P2P pairs; ExaFMM: depth 5, 3,305 boxes, 2,892 leaves, 890.5M estimated pairs. Geometric counts are not hardware counters.
+
+M2L phase timings: level 3 forward FFT 1.423 -> 0.327 s, Hadamard 1.222 -> 0.727 s; level 4 forward 3.825 -> 3.051 s, Hadamard 9.763 -> 7.830 s, inverse FFT 3.224 -> 3.246 s. Active source parents at levels 2/3/4: 56/208, 936/1664, 10136/13312; 4,056 padded parents skipped (26.7%). Prioritize level 4 Hadamard (8 s), buffer preparation (3.35 s), inverse FFT/postprocessing (3.76 s including inverse), cache locality and paired SIMD, then P2P throughput. Preserve a baseline library and verify full-vector parity and accuracy on both applications before promoting the optimization.
 
 ### k=50 and accuracy
 
@@ -79,13 +95,38 @@ Inlet has 18,694 triangles, P4 149,552 DOFs, P2 37,388, 299,104 quadrature point
 
 ### Dense MPI and solver benchmarks
 
-Same k=11.05 inlet, 1,430 triangles, 11,440 P4 DOFs, 2,860 P2 DOFs, quadrature order 8. Dense row partition preserves original test basis support and regular/singular quadrature, validated for all five operators locally. Distributed GMRES uses collective dot products and replicated coefficient vectors only, not full matrices. Manufactured RHS `B_dense @ probe`, not scattering RHS. Dense one-node full warmed matvec 0.132 s / GMRES 27.04 s (182 iterations); two nodes 0.063 s / 13.26 s (182 iterations), residual 9.73e-7 in both. ExaFMM one-node warmed 4.234 s, action difference vs dense 2.07e-8. Full SLEEF KiFMM and ExaFMM solves were still running or queued at latest check. ExaFMM has no native distributed tree integration in current code. Important: P4 automatically raises quadrature order to at least 8; initial parity failure was fixed by matching quadrature settings.
+Same k=11.05 inlet, 1,430 triangles, 11,440 P4 DOFs, 2,860 P2 DOFs, quadrature order 8. Dense row partition preserves original test basis support and regular/singular quadrature, validated for all five operators locally. Distributed GMRES uses collective dot products and replicated coefficient vectors only, not full matrices. Manufactured RHS `B_dense @ probe`, not scattering RHS. All five solver benchmarks finished; see table below. ExaFMM has no native distributed tree integration in current code. Important: P4 automatically raises quadrature order to at least 8; initial parity failure was fixed by matching quadrature settings.
 
 The pollution sweep itself was cancelled at user request; five of six points preserved. Do not compute inverse norm on every pollution sweep point; perform a separate inverse norm diagnostic sweep on selected fixed meshes. Current scattering formulation uses DP0 solution, P2 H and regularising single layer, P4 primal reference, eta=1, dipole at (1.88,0,0) along x. The most polluted computed point at k=11.05 target PPWL=3 has qO=5.178 and inverse norm 268.877.
 
+### Last verified timing tables before Linux transition
+
+The completed matched-accuracy operator comparison on the 39,984-P4-DOF inlet mesh at k=50 (32 threads, Helmholtz order 16, modified Helmholtz order 6, original KiFMM without SLEEF) gives:
+
+| Operator | KiFMM warmed matvec (s) | ExaFMM warmed matvec (s) | Relative action difference |
+|---|---:|---:|---:|
+| S_k | 17.44 | 4.99 | 3.56e-6 |
+| S_ik | 21.47 | 2.87 | 6.81e-8 |
+| K_k | 52.10 | 15.09 | 5.53e-6 |
+| K'_k | 17.29 | 5.00 | 5.60e-6 |
+| H_k | 104.15 | 29.82 | 6.28e-6 |
+| Combined B_k | 143.92 | 37.44 | 3.13e-6 |
+
+For the same manufactured-RHS k=11.05 P4 system (11,440 DOFs):
+
+| Method | Nodes | Warmed matvec (s) | GMRES time (s) | Iterations | Peak GiB/rank | Action rel. error vs dense |
+|---|---:|---:|---:|---:|---:|---:|
+| Dense | 1 | 0.132 | 27.04 | 182 | 3.94 | baseline |
+| Distributed dense | 2 | 0.063 | 13.26 | 182 | 2.50 | parity |
+| ExaFMM | 1 | 4.234 | 760.95 | 182 | 2.13 | 2.075e-8 |
+| KiFMM + SLEEF | 1 | 11.193 | 2087.47 | 182 | 4.26 | 5.404e-9 |
+| Distributed KiFMM + SLEEF | 2 | 6.382 | 1149.40 | 182 | 6.51 | 5.404e-9 |
+
+All five unpreconditioned GMRES solves converged at relative residual 9.734e-7; relative solution errors 3.62e-5. FMM order 10, ncrit=100 for both serial FMMs; MPI KiFMM fixed global depth 2/local depth 1 (ncrit not applicable). 32 active threads per rank, despite the two-node allocation reserving 256 CPUs. Two-node KiFMM reduces solve time by 1.82x but increases peak per-rank memory; dense is substantially faster at this size. This is a baseline SLEEF full-solve comparison, not the new experimental M2L implementation. Dense results: `inlet-distributed-dense/run.4fjJpi`, `run.5lVkgc`; FMM results: `inlet-fmm-dense-compare/run.k0fweM` (ExaFMM), `run.WxhzMh` (KiFMM), `run.ULyxK7` (MPI KiFMM).
+
 ## Irene files and active jobs
 
-Root `/ccc/work/cont003/gen18004/fierroma/pollution-platform`; results sibling `pollution-output`. Job scripts under `/ccc/work/cont003/gen18004/fierroma/pollution-install/kifmm-mpi-inlet-v2.9HforQ/large-1054`, `native-passes`, and `distributed-dense` subdirectories. `ccc_mpp` and `ccc_macct JOBID`; logs named `<jobname>.<jobid>.o` and `.e`. The installed baseline is `tools/kifmm-mpi-v2`, SLEEF build `tools/kifmm-mpi-v2-sleef` successfully loaded, experimental target `tools/kifmm-mpi-v2-sleef-m2l` not yet validated. The user's SSH alias is `irene`, via shared connection. If SSH fails, user may reopen via `ssh -O exit irene` and `ssh -MNf irene` on their machine. Do not run downloads/builds on the login node when a compute job is appropriate. Irene offline bundles use WORK, not HOME, for source and caches.
+Root `/ccc/work/cont003/gen18004/fierroma/pollution-platform`; results sibling `pollution-output`. Job scripts under `/ccc/work/cont003/gen18004/fierroma/pollution-install/kifmm-mpi-inlet-v2.9HforQ/large-1054`, `native-passes`, and `distributed-dense` subdirectories. `ccc_mpp` and `ccc_macct JOBID`; logs named `<jobname>.<jobid>.o` and `.e`. The installed baseline is `tools/kifmm-mpi-v2`, SLEEF build `tools/kifmm-mpi-v2-sleef` successfully loaded, experimental library `tools/kifmm-mpi-v2-sleef-m2l/lib/libkifmm.so` successfully built and validated for the sampled large native test. The user's SSH alias is `irene`, via shared connection. If SSH fails, user may reopen via `ssh -O exit irene` and `ssh -MNf irene` on their machine. Do not run downloads/builds on the login node when a compute job is appropriate. Irene offline bundles use WORK, not HOME, for source and caches.
 
 | Job | ID |
 |---|---:|
@@ -100,4 +141,4 @@ Root `/ccc/work/cont003/gen18004/fierroma/pollution-platform`; results sibling `
 | k=11.05 SLEEF KiFMM two nodes | 6514972 |
 | k=50 medium / large operator tests | 6514279 / 6514280 |
 
-These were active or queued at the last check before handoff; recheck actual status. Source branches are published; the local archive is an optional fallback. No need to stop the Irene jobs upon switching computer. The native workstation workflow should maintain a shared library for RSRS and Bempp; use separate baselines and experimental variants, validate accuracy and ABI, then report performance improvements.
+As of the latest Irene check, only medium/large operator benchmarks 6514279 and 6514280 were still running. All other listed jobs had completed. Source branches are published; the local archive is an optional fallback. No need to stop the Irene jobs upon switching computer. The native workstation workflow should maintain a shared library for RSRS and Bempp; use separate baselines and experimental variants, validate accuracy and ABI, then report performance improvements.
