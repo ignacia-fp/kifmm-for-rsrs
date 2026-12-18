@@ -1,0 +1,658 @@
+--- a/kifmm/Cargo.toml
++++ b/kifmm/Cargo.toml
+@@ -1,6 +1,7 @@
+ [features]
+ # Treat warnings as a build error.
+ strict = []
++mpi-system-libffi = ["mpi", "dep:libffi"]
+ mpi = ["dep:mpi", "dep:superslice", "dep:memoffset", "dep:mpi-sys", "rlst/mpi"]
+ 
+ [package]
+@@ -26,12 +27,13 @@
+ rayon = "1.9"
+ rand = "0.8.5"
+ kifmm-fftw-sys = { path = "../fftw-sys" }
+-green-kernels = { git = "https://github.com/skailasa/green-kernels" }
++green-kernels = { path = "../../green-kernels" }
+ lazy_static = "1.4.0"
+ num-complex = "0.4.5"
+ mpi = { version = "0.8.*", optional = true, default-features = false, features = ["complex"] }
+ 
+ mpi-sys = { version="0.2.2", optional=true }
++libffi = { version = "3", optional = true, features = ["system"] }
+ memoffset = {version = "0.9.1", optional = true}
+ pulp = "0.18.12"
+ bytemuck = "1.16.0"
+@@ -101,6 +103,10 @@
+ name = "mpi_test_fmm"
+ required-features = ["mpi"]
+ 
++[[example]]
++name = "mpi_modified_helmholtz"
++required-features = ["mpi"]
++
+ [package.metadata.example.mpi_test_fmm.templated-examples]
+ command = "mpirun -n {{NPROCESSES}}"
+ 
+--- a/kifmm/src/fmm/kernel.rs
++++ b/kifmm/src/fmm/kernel.rs
+@@ -4,6 +4,27 @@
+ use crate::modified_helmholtz::ModifiedHelmholtz3dComplexKernel;
+ use crate::traits::fmm::HomogenousKernel;
+ 
++#[cfg(feature = "mpi")]
++pub(crate) trait HelmholtzFamily:
++    green_kernels::traits::Kernel + HomogenousKernel + Default + Clone + Send + Sync
++{
++}
++
++#[cfg(feature = "mpi")]
++impl<T: RlstScalar<Complex = T>> HelmholtzFamily for Helmholtz3dKernel<T> where
++    Self: green_kernels::traits::Kernel<T = T> + Default + Clone + Send + Sync
++{
++}
++
++#[cfg(feature = "mpi")]
++impl<T: RlstScalar<Complex = T>> HelmholtzFamily for ModifiedHelmholtz3dComplexKernel<T>
++where
++    Self: green_kernels::traits::Kernel<T = T> + Default + Clone + Send + Sync,
++    T: Send + Sync,
++    T::Real: Send + Sync,
++{
++}
++
+ impl<T> HomogenousKernel for Laplace3dKernel<T>
+ where
+     T: RlstScalar,
+--- a/kifmm/src/fmm/types.rs
++++ b/kifmm/src/fmm/types.rs
+@@ -1344,6 +1344,7 @@
+     // TODO: Replaec with u64
+     /// Store charge queries displacments to receive
+     pub(crate) charge_receive_queries_displacements: Vec<Count>,
++    pub(crate) charge_reply_to_tree: Vec<usize>,
+ }
+ 
+ /// Specified owned range defined by owned roots of local trees at each rank.
+--- a/kifmm/src/fmm/builder/multi_node.rs
++++ b/kifmm/src/fmm/builder/multi_node.rs
+@@ -409,6 +409,7 @@
+                 charge_send_queries_displacements: Vec::default(),
+                 charge_receive_queries_counts: Vec::default(),
+                 charge_receive_queries_displacements: Vec::default(),
++                charge_reply_to_tree: Vec::default(),
+                 ghost_received_queries_charge: Vec::default(),
+                 ghost_received_queries_charge_counts: Vec::default(),
+                 ghost_received_queries_charge_displacements: Vec::default(),
+--- a/kifmm/src/fmm/charge_handler/multi_node.rs
++++ b/kifmm/src/fmm/charge_handler/multi_node.rs
+@@ -175,7 +175,9 @@
+                     .all_to_all_varcount_into(&partition_send, &mut partition_receive);
+             }
+ 
+-            self.charges = requested_queries;
++            for (value, &tree_index) in requested_queries.into_iter().zip(&self.charge_reply_to_tree) {
++                self.charges[tree_index] = value;
++            }
+ 
+             // Setup data dependencies for U list
+             self.u_list_exchange();
+--- a/kifmm/src/fmm/field_translation/metadata/multi_node/metadata.rs
++++ b/kifmm/src/fmm/field_translation/metadata/multi_node/metadata.rs
+@@ -1,5 +1,5 @@
+ use green_kernels::{
+-    helmholtz_3d::Helmholtz3dKernel, laplace_3d::Laplace3dKernel, traits::Kernel as KernelTrait,
++    laplace_3d::Laplace3dKernel, traits::Kernel as KernelTrait,
+     types::GreenKernelEvalType,
+ };
+ use itertools::{izip, Itertools};
+@@ -208,9 +208,11 @@
+         }
+ 
+         // Sort queries by destination rank
++        let mut charge_reply_to_tree = Vec::new();
+         let queries = {
+             let mut indices = (0..global_indices.len()).collect_vec();
+             indices.sort_by_key(|&i| ranks[i]);
++            charge_reply_to_tree.extend_from_slice(&indices);
+ 
+             let mut sorted_queries_ = Vec::with_capacity(global_indices.len());
+             for i in indices {
+@@ -447,7 +449,12 @@
+         self.charge_index_pointer_sources = charge_index_pointer_sources;
+         self.charge_index_pointer_targets = charge_index_pointer_targets;
+         self.kernel_eval_size = kernel_eval_size;
+-        self.charges = requested_queries;
++        assert_eq!(requested_queries.len(), charge_reply_to_tree.len());
++        self.charges = vec![Scalar::default(); charge_reply_to_tree.len()];
++        for (value, &tree_index) in requested_queries.into_iter().zip(&charge_reply_to_tree) {
++            self.charges[tree_index] = value;
++        }
++        self.charge_reply_to_tree = charge_reply_to_tree;
+ 
+         // Can perform U list exchange now
+         let (_, duration) = optionally_time(self.timed, || {
+@@ -670,13 +677,14 @@
+     }
+ }
+ 
+-impl<Scalar, FieldTranslation> MetadataAccess
+-    for KiFmmMulti<Scalar, Helmholtz3dKernel<Scalar>, FieldTranslation>
++impl<Scalar, Kernel, FieldTranslation> MetadataAccess
++    for KiFmmMulti<Scalar, Kernel, FieldTranslation>
+ where
+     Scalar: RlstScalar<Complex = Scalar> + Default + Equivalence,
++    Kernel: crate::fmm::kernel::HelmholtzFamily<T = Scalar>,
+     <Scalar as RlstScalar>::Real: RlstScalar + Default + Equivalence + Float,
+     FieldTranslation: FieldTranslationTrait + Send + Sync + Default,
+-    KiFmm<Scalar, Helmholtz3dKernel<Scalar>, FieldTranslation>: DataAccess<Scalar = Scalar, Tree = SingleNodeFmmTree<Scalar::Real>>
++    KiFmm<Scalar, Kernel, FieldTranslation>: DataAccess<Scalar = Scalar, Tree = SingleNodeFmmTree<Scalar::Real>>
+         + SourceToTargetTranslationMetadata
+         + SourceTranslationMetadata<Scalar>
+         + TargetTranslationMetadata<Scalar>,
+--- a/kifmm/src/fmm/field_translation/metadata/multi_node/source/helmholtz.rs
++++ b/kifmm/src/fmm/field_translation/metadata/multi_node/source/helmholtz.rs
+@@ -1,5 +1,5 @@
+ use green_kernels::{
+-    helmholtz_3d::Helmholtz3dKernel, traits::Kernel as KernelTrait, types::GreenKernelEvalType,
++    types::GreenKernelEvalType,
+ };
+ use itertools::Itertools;
+ use mpi::traits::{Communicator, Equivalence};
+@@ -32,9 +32,10 @@
+     },
+ };
+ 
+-impl<Scalar, FieldTranslation> SourceTranslationMetadata<Scalar>
+-    for KiFmmMulti<Scalar, Helmholtz3dKernel<Scalar>, FieldTranslation>
++impl<Scalar, Kernel, FieldTranslation> SourceTranslationMetadata<Scalar>
++    for KiFmmMulti<Scalar, Kernel, FieldTranslation>
+ where
++    Kernel: crate::fmm::kernel::HelmholtzFamily<T = Scalar>,
+     Scalar: RlstScalar<Complex = Scalar>
+         + Default
+         + Epsilon
+--- a/kifmm/src/fmm/field_translation/metadata/multi_node/target/helmholtz.rs
++++ b/kifmm/src/fmm/field_translation/metadata/multi_node/target/helmholtz.rs
+@@ -1,5 +1,5 @@
+ use green_kernels::{
+-    helmholtz_3d::Helmholtz3dKernel, traits::Kernel as KernelTrait, types::GreenKernelEvalType,
++    types::GreenKernelEvalType,
+ };
+ use itertools::Itertools;
+ use mpi::traits::{Communicator, Equivalence};
+@@ -32,9 +32,10 @@
+     },
+ };
+ 
+-impl<Scalar, FieldTranslation> TargetTranslationMetadata<Scalar>
+-    for KiFmmMulti<Scalar, Helmholtz3dKernel<Scalar>, FieldTranslation>
++impl<Scalar, Kernel, FieldTranslation> TargetTranslationMetadata<Scalar>
++    for KiFmmMulti<Scalar, Kernel, FieldTranslation>
+ where
++    Kernel: crate::fmm::kernel::HelmholtzFamily<T = Scalar>,
+     // Scalar: RlstScalar<Complex = Scalar> + Default + Epsilon + MatrixSvd + Equivalence,
+     // <Scalar as RlstScalar>::Real: Default + Sync + Send + Default + Equivalence + Float + Epsilon,
+     Scalar: RlstScalar<Complex = Scalar>
+--- a/kifmm/src/fmm/field_translation/metadata/multi_node/source_to_target/helmholtz.rs
++++ b/kifmm/src/fmm/field_translation/metadata/multi_node/source_to_target/helmholtz.rs
+@@ -44,9 +44,10 @@
+     BlasFieldTranslationIa, FftFieldTranslation, FmmSvdMode,
+ };
+ 
+-impl<Scalar> SourceToTargetTranslationMetadata
+-    for KiFmmMulti<Scalar, Helmholtz3dKernel<Scalar>, FftFieldTranslation<Scalar>>
++impl<Scalar, Kernel> SourceToTargetTranslationMetadata
++    for KiFmmMulti<Scalar, Kernel, FftFieldTranslation<Scalar>>
+ where
++    Kernel: crate::fmm::kernel::HelmholtzFamily<T = Scalar>,
+     Scalar: RlstScalar<Complex = Scalar>
+         + Default
+         + AsComplex
+--- a/kifmm/src/modified_helmholtz.rs
++++ b/kifmm/src/modified_helmholtz.rs
+@@ -5,6 +5,252 @@
+ use num::traits::{FloatConst, One, Zero};
+ use rayon::prelude::*;
+ use rlst::RlstScalar;
++
++#[cfg(feature = "mpi")]
++mod mpi_ffi {
++    use super::{distributed_evaluator, ModifiedHelmholtzMpi};
++    use crate::traits::{
++        fmm::{ChargeHandler, DataAccessMulti, EvaluateMulti},
++        tree::MultiFmmTree,
++    };
++    use green_kernels::{helmholtz_3d::Helmholtz3dKernel, types::GreenKernelEvalType};
++    use mpi::raw::FromRaw;
++    use rlst::c64;
++    use std::{ffi::c_int, mem::MaybeUninit, ptr, slice};
++
++    type HelmholtzMpi =
++        crate::fmm::types::KiFmmMulti<c64, Helmholtz3dKernel<c64>, crate::FftFieldTranslation<c64>>;
++
++    /// Collectively construct a Helmholtz value-and-gradient point evaluator.
++    ///
++    /// # Safety
++    /// Same requirements as kifmm_yukawa_mpi_create.
++    #[no_mangle]
++    pub unsafe extern "C" fn kifmm_helmholtz_mpi_create(
++        comm: c_int,
++        sources: *const f64,
++        ns: usize,
++        targets: *const f64,
++        nt: usize,
++        kappa: f64,
++        order: usize,
++        local_depth: u64,
++        global_depth: u64,
++    ) -> *mut HelmholtzMpi {
++        let mut owned = MaybeUninit::uninit();
++        if mpi_sys::MPI_Comm_dup(mpi_sys::RSMPI_Comm_f2c(comm), owned.as_mut_ptr()) != 0 {
++            return ptr::null_mut();
++        }
++        let comm = mpi::topology::SimpleCommunicator::from_raw(owned.assume_init());
++        let sources = slice::from_raw_parts(sources, 3 * ns);
++        let targets = slice::from_raw_parts(targets, 3 * nt);
++        let charges = vec![c64::new(0.0, 0.0); ns];
++        let result = (|| {
++            crate::MultiNodeBuilder::new(false)
++                .tree(
++                    &comm,
++                    sources,
++                    targets,
++                    local_depth,
++                    global_depth,
++                    true,
++                    crate::tree::types::SortKind::Samplesort { n_samples: 64 },
++                )?
++                .parameters(
++                    &charges,
++                    &[order],
++                    Helmholtz3dKernel::new(kappa),
++                    GreenKernelEvalType::ValueDeriv,
++                    crate::FftFieldTranslation::new(None),
++                )?
++                .build()
++        })();
++        result
++            .map(|fmm| Box::into_raw(Box::new(fmm)))
++            .unwrap_or(ptr::null_mut())
++    }
++
++    /// # Safety
++    /// The evaluator and the charge buffer must be live.
++    #[no_mangle]
++    pub unsafe extern "C" fn kifmm_helmholtz_mpi_apply(
++        fmm: *mut HelmholtzMpi,
++        charges: *const c64,
++        count: usize,
++    ) -> c_int {
++        let fmm = &mut *fmm;
++        let charges = slice::from_raw_parts(charges, count);
++        if fmm
++            .attach_charges_unordered(charges)
++            .and_then(|_| fmm.evaluate())
++            .is_ok()
++        {
++            0
++        } else {
++            1
++        }
++    }
++
++    /// # Safety
++    /// The evaluator and both output pointers must be valid.
++    #[no_mangle]
++    pub unsafe extern "C" fn kifmm_helmholtz_mpi_result(
++        fmm: *const HelmholtzMpi,
++        indices: *mut *const usize,
++        values: *mut *const c64,
++    ) -> usize {
++        let fmm = &*fmm;
++        let ids = &fmm.tree().target_tree().global_indices;
++        *indices = ids.as_ptr();
++        *values = fmm.potentials().unwrap().as_ptr();
++        ids.len()
++    }
++
++    /// # Safety
++    /// Pass a live handle from kifmm_helmholtz_mpi_create exactly once.
++    #[no_mangle]
++    pub unsafe extern "C" fn kifmm_helmholtz_mpi_destroy(fmm: *mut HelmholtzMpi) {
++        drop(Box::from_raw(fmm));
++    }
++
++    /// Collectively create an evaluator from a borrowed Fortran MPI handle.
++    ///
++    /// # Safety
++    /// The handle must identify a live intracommunicator. Points must be valid
++    /// double arrays of length 3 * count, with positive counts on every rank.
++    #[no_mangle]
++    pub unsafe extern "C" fn kifmm_yukawa_mpi_create(
++        comm: c_int,
++        sources: *const f64,
++        ns: usize,
++        targets: *const f64,
++        nt: usize,
++        omega: f64,
++        order: usize,
++        local_depth: u64,
++        global_depth: u64,
++    ) -> *mut ModifiedHelmholtzMpi {
++        let mut owned = MaybeUninit::uninit();
++        if mpi_sys::MPI_Comm_dup(mpi_sys::RSMPI_Comm_f2c(comm), owned.as_mut_ptr()) != 0 {
++            return ptr::null_mut();
++        }
++        let comm = mpi::topology::SimpleCommunicator::from_raw(owned.assume_init());
++        let sources = slice::from_raw_parts(sources, 3 * ns);
++        let targets = slice::from_raw_parts(targets, 3 * nt);
++        let charges = vec![c64::new(0.0, 0.0); ns];
++        distributed_evaluator(
++            &comm,
++            sources,
++            targets,
++            &charges,
++            omega,
++            order,
++            local_depth,
++            global_depth,
++        )
++        .map(|fmm| Box::into_raw(Box::new(fmm)))
++        .unwrap_or(ptr::null_mut())
++    }
++
++    /// Collectively evaluate the potentials for new charges in input order.
++    ///
++    /// # Safety
++    /// The evaluator must be live and charges must contain count complex values.
++    #[no_mangle]
++    pub unsafe extern "C" fn kifmm_yukawa_mpi_apply(
++        fmm: *mut ModifiedHelmholtzMpi,
++        charges: *const c64,
++        count: usize,
++    ) -> c_int {
++        let fmm = &mut *fmm;
++        let charges = slice::from_raw_parts(charges, count);
++        if fmm
++            .attach_charges_unordered(charges)
++            .and_then(|_| fmm.evaluate())
++            .is_ok()
++        {
++            0
++        } else {
++            1
++        }
++    }
++
++    /// Expose borrowed results in target-tree order, valid until the next apply.
++    ///
++    /// # Safety
++    /// The evaluator and both output pointers must be valid.
++    #[no_mangle]
++    pub unsafe extern "C" fn kifmm_yukawa_mpi_result(
++        fmm: *const ModifiedHelmholtzMpi,
++        indices: *mut *const usize,
++        values: *mut *const c64,
++    ) -> usize {
++        let fmm = &*fmm;
++        let ids = &fmm.tree().target_tree().global_indices;
++        let potentials = fmm.potentials().unwrap();
++        *indices = ids.as_ptr();
++        *values = potentials.as_ptr();
++        ids.len()
++    }
++
++    /// Collectively destroy an evaluator before finalizing MPI.
++    ///
++    /// # Safety
++    /// Pass a live handle from kifmm_yukawa_mpi_create exactly once.
++    #[no_mangle]
++    pub unsafe extern "C" fn kifmm_yukawa_mpi_destroy(fmm: *mut ModifiedHelmholtzMpi) {
++        drop(Box::from_raw(fmm));
++    }
++}
++
++/// Distributed double-precision modified Helmholtz point evaluator.
++#[cfg(feature = "mpi")]
++pub type ModifiedHelmholtzMpi = crate::fmm::types::KiFmmMulti<
++    rlst::c64,
++    ModifiedHelmholtz3dComplexKernel<rlst::c64>,
++    crate::FftFieldTranslation<rlst::c64>,
++>;
++
++/// Build a collective value-only evaluator from each rank's input partitions.
++///
++/// Supply xyz triples and one complex charge per local source. Potentials
++/// follow the distributed target tree ordering, with global IDs available
++/// through the tree. Keep the communicator alive while using the evaluator.
++#[cfg(feature = "mpi")]
++#[allow(clippy::too_many_arguments)]
++pub fn distributed_evaluator(
++    comm: &mpi::topology::SimpleCommunicator,
++    sources: &[f64],
++    targets: &[f64],
++    charges: &[rlst::c64],
++    omega: f64,
++    order: usize,
++    local_depth: u64,
++    global_depth: u64,
++) -> Result<ModifiedHelmholtzMpi, Box<dyn std::error::Error>> {
++    use mpi::traits::Communicator;
++    if comm.size() < 2 {
++        return Err("The distributed evaluator requires at least two ranks. Use SingleNodeBuilder for one rank.".into());
++    }
++    Ok(crate::MultiNodeBuilder::new(false)
++        .tree(
++            comm,
++            sources,
++            targets,
++            local_depth,
++            global_depth,
++            true,
++            crate::tree::types::SortKind::Samplesort { n_samples: 64 },
++        )?
++        .parameters(
++            charges,
++            &[order],
++            ModifiedHelmholtz3dComplexKernel::new(omega),
++            GreenKernelEvalType::Value,
++            crate::FftFieldTranslation::new(None),
++        )?
++        .build()?)
++}
+ 
+ fn check_dimensions_evaluate<K, T>(
+     kernel: &K,
+--- a/kifmm/examples/mpi_modified_helmholtz.rs
++++ b/kifmm/examples/mpi_modified_helmholtz.rs
+@@ -0,0 +1,189 @@
++use green_kernels::{traits::Kernel, types::GreenKernelEvalType};
++use kifmm::modified_helmholtz::{distributed_evaluator, ModifiedHelmholtz3dComplexKernel};
++use kifmm::traits::{
++    field::TargetTranslation,
++    fmm::{ChargeHandler, DataAccessMulti, EvaluateMulti},
++    tree::{MultiFmmTree, SingleFmmTree, SingleTree},
++};
++use kifmm::tree::types::MortonKey;
++use kifmm::tree::helpers::points_fixture;
++use kifmm::{DataAccess, Evaluate, FftFieldTranslation, SingleNodeBuilder};
++use mpi::collective::SystemOperation;
++use mpi::traits::{Communicator, CommunicatorCollectives};
++use rlst::{c64, RawAccess};
++use std::io::{Read, Write};
++
++fn main() {
++    let universe = mpi::initialize().unwrap();
++    let world = universe.world();
++    let rank = world.rank() as usize;
++    let size = world.size() as usize;
++    let baseline = std::env::args().nth(1).expect("supply a baseline file");
++    let n = 1024;
++    let omega = 4.0;
++    let sources = points_fixture::<f64>(n, None, None, Some(10));
++    let targets = points_fixture::<f64>(n, None, None, Some(10));
++    let charges: Vec<_> = (0..n)
++        .map(|j| c64::new(1.0 + j as f64 / n as f64, (j as f64).sin()))
++        .collect();
++    if size == 1 {
++        let mut serial = SingleNodeBuilder::new(false)
++            .tree(sources.data(), targets.data(), None, Some(3), true)
++            .unwrap()
++            .parameters(
++                &charges,
++                &[10],
++                ModifiedHelmholtz3dComplexKernel::new(omega),
++                GreenKernelEvalType::Value,
++                FftFieldTranslation::new(None),
++                None,
++            )
++            .unwrap()
++            .build()
++            .unwrap();
++        for factor in [1.0, -0.5] {
++            let scaled: Vec<_> = charges.iter().map(|&q| q * factor).collect();
++            serial.clear().unwrap();
++            serial.attach_charges_unordered(&scaled).unwrap();
++            serial.evaluate().unwrap();
++            let mut values = vec![0.0_f64; 2 * n];
++            for (&index, value) in serial
++                .tree()
++                .target_tree()
++                .all_global_indices()
++                .unwrap()
++                .iter()
++                .zip(serial.potentials().unwrap())
++            {
++                values[2 * index] = value.re;
++                values[2 * index + 1] = value.im;
++            }
++            let mut file = std::fs::File::create(format!("{baseline}.{factor}")).unwrap();
++            for value in values {
++                file.write_all(&value.to_le_bytes()).unwrap();
++            }
++            println!("ranks=1 charge_scale={factor} baseline saved");
++        }
++        return;
++    }
++    let start = rank * n / size;
++    let end = (rank + 1) * n / size;
++    let mut evaluator = distributed_evaluator(
++        &world,
++        &sources.data()[3 * start..3 * end],
++        &targets.data()[3 * start..3 * end],
++        &charges[start..end],
++        omega,
++        10,
++        1,
++        2,
++    )
++    .unwrap();
++    let domain = MultiFmmTree::domain(evaluator.tree());
++    let leaf = |p: &[f64]| MortonKey::from_point(p.try_into().unwrap(), domain, 3);
++    let source_keys: Vec<_> = sources.data().chunks_exact(3).map(leaf).collect();
++    let target_keys: Vec<_> = targets.data().chunks_exact(3).map(leaf).collect();
++    for factor in [1.0, -0.5] {
++        let scaled: Vec<_> = charges.iter().map(|&q| q * factor).collect();
++        evaluator.clear().unwrap();
++        evaluator
++            .attach_charges_unordered(&scaled[start..end])
++            .unwrap();
++        evaluator.p2p().unwrap();
++        let local_near = evaluator.potentials().unwrap().clone();
++        evaluator
++            .attach_charges_unordered(&scaled[start..end])
++            .unwrap();
++        evaluator.evaluate().unwrap();
++        let indices = &evaluator.tree().target_tree().global_indices;
++        let potentials = evaluator.potentials().unwrap();
++        assert_eq!(indices.len(), potentials.len());
++        let mut owned = vec![0i32; n];
++        let mut values = vec![0.0; 2 * n];
++        let mut near_values = vec![0.0; 2 * n];
++        for ((&index, value), near) in indices.iter().zip(potentials).zip(&local_near) {
++            owned[index] += 1;
++            values[2 * index] = value.re;
++            values[2 * index + 1] = value.im;
++            near_values[2 * index] = near.re;
++            near_values[2 * index + 1] = near.im;
++        }
++        let mut ownership = vec![0i32; n];
++        world.all_reduce_into(&owned[..], &mut ownership[..], SystemOperation::sum());
++        assert!(ownership.iter().all(|&count| count == 1));
++        let mut computed = vec![0.0; 2 * n];
++        world.all_reduce_into(&values[..], &mut computed[..], SystemOperation::sum());
++        let mut computed_near = vec![0.0; 2 * n];
++        world.all_reduce_into(&near_values[..], &mut computed_near[..], SystemOperation::sum());
++        let mut direct = vec![c64::new(0.0, 0.0); n];
++        ModifiedHelmholtz3dComplexKernel::new(omega).evaluate_st(
++            GreenKernelEvalType::Value,
++            sources.data(),
++            targets.data(),
++            &scaled,
++            &mut direct,
++        );
++        let exact: Vec<_> = direct.iter().flat_map(|z| [z.re, z.im]).collect();
++        let kernel = ModifiedHelmholtz3dComplexKernel::<c64>::new(omega);
++        let exact_near: Vec<_> = targets.data().chunks_exact(3).zip(&target_keys)
++            .flat_map(|(target, key)| {
++                let mut neighbors = key.neighbors();
++                neighbors.push(*key);
++                let mut sum = c64::new(0.0, 0.0);
++                for ((source, source_key), &charge) in
++                    sources.data().chunks_exact(3).zip(&source_keys).zip(&scaled)
++                {
++                    if neighbors.contains(source_key) {
++                        let mut value = [c64::new(0.0, 0.0)];
++                        kernel.greens_fct(GreenKernelEvalType::Value, source, target, &mut value);
++                        sum += value[0] * charge;
++                    }
++                }
++                [sum.re, sum.im]
++            }).collect();
++        let far = subtract(&computed, &computed_near);
++        let exact_far = subtract(&exact, &exact_near);
++        if rank == 0 {
++            println!("near_error={:.6e} far_error={:.6e}",
++                relative_error(&computed_near, &exact_near), relative_error(&far, &exact_far));
++        }
++        let error = relative_error(&computed, &exact);
++        let path = format!("{baseline}.{factor}");
++        {
++            let mut bytes = Vec::new();
++            std::fs::File::open(path)
++                .unwrap()
++                .read_to_end(&mut bytes)
++                .unwrap();
++            assert_eq!(bytes.len(), 8 * computed.len());
++            let serial: Vec<_> = bytes
++                .chunks_exact(8)
++                .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
++                .collect();
++            let difference = relative_error(&computed, &serial);
++            if rank == 0 {
++                println!(
++                    "ranks={size} charge_scale={factor} versus_one_rank={difference:.3e} versus_direct={error:.3e}"
++                );
++            }
++            assert!(
++                difference < 1e-7 && error < 1e-4,
++                "rank-count relative difference {difference}, direct relative error {error}"
++            );
++        }
++    }
++}
++
++fn subtract(a: &[f64], b: &[f64]) -> Vec<f64> {
++    a.iter().zip(b).map(|(x, y)| x - y).collect()
++}
++
++fn relative_error(actual: &[f64], reference: &[f64]) -> f64 {
++    let error: f64 = actual
++        .iter()
++        .zip(reference)
++        .map(|(a, b)| (a - b).powi(2))
++        .sum();
++    let norm: f64 = reference.iter().map(|x| x.powi(2)).sum();
++    (error / norm).sqrt()
++}

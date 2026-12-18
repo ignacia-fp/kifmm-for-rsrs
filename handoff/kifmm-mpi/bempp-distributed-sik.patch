@@ -1,0 +1,350 @@
+--- a/bempp_cl/api/fmm/distributed_sik.py
++++ b/bempp_cl/api/fmm/distributed_sik.py
+@@ -0,0 +1,127 @@
++"""Collective same-grid modified Helmholtz single layer using MPI KiFMM."""
++
++import ctypes as ct
++
++import numpy as np
++
++from .kifmm import _load_kifmm_library
++from .partitioned_corrections import local_singular_matrix, near_correction
++
++
++def _partition(count, size, rank):
++    return slice(rank * count // size, (rank + 1) * count // size)
++
++
++class DistributedSik:
++    """Weak S_ik action with contiguous input coefficients and output rows.
++
++    The mesh and sparse quadrature/source maps are replicated in this first
++    implementation. The point evaluation is distributed. All ranks must
++    construct, apply and close the operator collectively.
++    """
++
++    def __init__(self, comm, operator, *, local_depth=1, global_depth=2):
++        from bempp_cl.api.fmm.fmm_assembler import get_space_map_to_points
++        from bempp_cl.api.integration.triangle_gauss import rule
++
++        descriptor = operator.descriptor
++        if descriptor.identifier != "modified_helmholtz_single_layer_boundary":
++            raise ValueError("DistributedSik requires a modified Helmholtz single-layer operator.")
++        trial, test = operator.domain, operator.dual_to_range
++        if trial.grid != test.grid or trial.requires_dof_transformation or test.requires_dof_transformation:
++            raise ValueError("DistributedSik requires untransformed spaces on the same grid.")
++        if descriptor.precision != "double":
++            raise ValueError("DistributedSik requires double precision.")
++        self._comm = comm
++        self._global_cols = trial.global_dof_count
++        self.trial_slice = _partition(self._global_cols, comm.size, comm.rank)
++        self.test_slice = _partition(test.global_dof_count, comm.size, comm.rank)
++        self._handle = None
++        self._serial = None
++        if comm.size == 1:
++            self._serial = operator.weak_form()
++            return
++
++        parameters = operator.parameters
++        order = max(parameters.quadrature.regular, trial.order + test.order)
++        omega = descriptor.options[0]
++        grid = trial.grid
++        points = grid.map_to_point_cloud(order, precision="double")
++        self._npoints = len(points)
++        self._point_slice = _partition(self._npoints, comm.size, comm.rank)
++        if self._npoints < comm.size:
++            raise ValueError("Each rank must own at least one quadrature point.")
++        self._source = get_space_map_to_points(trial, order)
++        self._target = get_space_map_to_points(test, order, return_transpose=True)
++        self._singular = local_singular_matrix(comm, operator)
++        self._correction_points, self._near = near_correction(
++            comm, grid, rule(order)[0], "modified_helmholtz", np.array([omega]),
++        )
++        lib = _load_kifmm_library()
++        pointer, size = ct.c_void_p, ct.c_size_t
++        try:
++            create = lib.kifmm_yukawa_mpi_create
++            self._apply = lib.kifmm_yukawa_mpi_apply
++            self._result = lib.kifmm_yukawa_mpi_result
++            self._destroy = lib.kifmm_yukawa_mpi_destroy
++        except AttributeError as exc:
++            raise RuntimeError("The loaded KiFMM library lacks the modified Helmholtz MPI API.") from exc
++        create.argtypes = [ct.c_int, pointer, size, pointer, size, ct.c_double, size, ct.c_uint64, ct.c_uint64]
++        create.restype = pointer
++        self._apply.argtypes = [pointer, pointer, size]
++        self._apply.restype = ct.c_int
++        self._result.argtypes = [pointer, ct.POINTER(pointer), ct.POINTER(pointer)]
++        self._result.restype = size
++        self._destroy.argtypes = [pointer]
++        self._destroy.restype = None
++        local = np.ascontiguousarray(points[self._point_slice], dtype=np.float64)
++        self._handle = create(
++            comm.py2f(), local.ctypes.data, len(local), local.ctypes.data, len(local),
++            omega, parameters.fmm.expansion_order, local_depth, global_depth,
++        )
++        if not self._handle:
++            raise RuntimeError("Could not construct the distributed KiFMM evaluator.")
++
++    def matvec(self, local_coefficients):
++        """Collectively apply the weak form and return the locally owned rows."""
++        local = np.asarray(local_coefficients, dtype=np.complex128).reshape(-1)
++        expected = self.trial_slice.stop - self.trial_slice.start
++        if self._comm.allreduce(int(local.size != expected)):
++            raise ValueError("Coefficient block has the wrong size on at least one rank.")
++        if self._serial is not None:
++            return self._serial @ local
++        if not self._handle:
++            raise RuntimeError("DistributedSik is closed.")
++        coefficients = np.concatenate(self._comm.allgather(local))
++        charges = self._source @ coefficients
++        local_charges = np.ascontiguousarray(charges[self._point_slice])
++        status = self._apply(self._handle, local_charges.ctypes.data, len(local_charges))
++        if self._comm.allreduce(status):
++            raise RuntimeError("Distributed KiFMM evaluation failed.")
++        ids, values = ct.c_void_p(), ct.c_void_p()
++        count = self._result(self._handle, ct.byref(ids), ct.byref(values))
++        partial = np.zeros(self._npoints, dtype=np.complex128)
++        if count:
++            indices = np.ctypeslib.as_array((ct.c_size_t * count).from_address(ids.value))
++            potentials = np.ctypeslib.as_array((ct.c_double * (2 * count)).from_address(values.value))
++            partial[indices] = potentials.view(np.complex128)
++        partial[self._correction_points] -= self._near(charges)[:, 0]
++        total = np.empty_like(partial)
++        self._comm.Allreduce(partial, total)
++        regular = self._target @ total
++        local_singular = self._singular @ coefficients
++        singular = np.empty_like(local_singular)
++        self._comm.Allreduce(local_singular, singular)
++        return (regular + singular)[self.test_slice]
++
++    def close(self):
++        """Release the collective evaluator before MPI finalizes."""
++        if self._handle:
++            self._destroy(self._handle)
++            self._handle = None
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc):
++        self.close()
+--- a/bempp_cl/api/fmm/distributed_helmholtz.py
++++ b/bempp_cl/api/fmm/distributed_helmholtz.py
+@@ -0,0 +1,78 @@
++"""MPI Helmholtz point session for Bempp's scalar boundary evaluators."""
++
++import ctypes as ct
++
++import numpy as np
++
++from .kifmm import _load_kifmm_library
++from .distributed_sik import _partition
++from .partitioned_corrections import near_correction
++
++
++class DistributedHelmholtzSession:
++    """Collective value/gradient evaluation on a replicated Bempp grid."""
++
++    def __init__(self, comm, grid, kappa, parameters, *, local_depth=1, global_depth=2):
++        from bempp_cl.api.integration.triangle_gauss import rule
++
++        self.comm = comm
++        order = parameters.quadrature.regular
++        points = grid.map_to_point_cloud(order, precision="double")
++        self.count = len(points)
++        if self.count < comm.size:
++            raise ValueError("Each rank must own at least one quadrature point.")
++        self.owned = _partition(self.count, comm.size, comm.rank)
++        self.correction_points, self.near = near_correction(
++            comm, grid, rule(order)[0], "helmholtz", np.array([kappa, 0.0]),
++        )
++        lib = _load_kifmm_library()
++        pointer, size = ct.c_void_p, ct.c_size_t
++        create = lib.kifmm_helmholtz_mpi_create
++        self._apply = lib.kifmm_helmholtz_mpi_apply
++        self._result = lib.kifmm_helmholtz_mpi_result
++        self._destroy = lib.kifmm_helmholtz_mpi_destroy
++        create.argtypes = [ct.c_int, pointer, size, pointer, size, ct.c_double, size, ct.c_uint64, ct.c_uint64]
++        create.restype = pointer
++        self._apply.argtypes = [pointer, pointer, size]
++        self._apply.restype = ct.c_int
++        self._result.argtypes = [pointer, ct.POINTER(pointer), ct.POINTER(pointer)]
++        self._result.restype = size
++        self._destroy.argtypes = [pointer]
++        self._destroy.restype = None
++        local = np.ascontiguousarray(points[self.owned], dtype=np.float64)
++        self._handle = create(
++            comm.py2f(), local.ctypes.data, len(local), local.ctypes.data, len(local),
++            kappa, parameters.fmm.expansion_order, local_depth, global_depth,
++        )
++        if not self._handle:
++            raise RuntimeError("Could not construct the MPI Helmholtz evaluator.")
++
++    def evaluate(self, charges):
++        """Return corrected point potentials and gradients in global point order."""
++        local = np.ascontiguousarray(charges[self.owned], dtype=np.complex128)
++        status = self._apply(self._handle, local.ctypes.data, len(local))
++        if self.comm.allreduce(status):
++            raise RuntimeError("MPI Helmholtz evaluation failed.")
++        ids, values = ct.c_void_p(), ct.c_void_p()
++        count = self._result(self._handle, ct.byref(ids), ct.byref(values))
++        partial = np.zeros((self.count, 4), dtype=np.complex128)
++        if count:
++            indices = np.ctypeslib.as_array((ct.c_size_t * count).from_address(ids.value))
++            data = np.ctypeslib.as_array((ct.c_double * (8 * count)).from_address(values.value))
++            partial[indices] = data.view(np.complex128).reshape(-1, 4)
++        partial[self.correction_points] -= self.near(charges)
++        result = np.empty_like(partial)
++        self.comm.Allreduce(partial, result)
++        return result
++
++    def close(self):
++        """Release the collective session."""
++        if self._handle:
++            self._destroy(self._handle)
++            self._handle = None
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc):
++        self.close()
+--- a/bempp_cl/api/fmm/partitioned_corrections.py
++++ b/bempp_cl/api/fmm/partitioned_corrections.py
+@@ -0,0 +1,67 @@
++"""Target-owned correction contributions for the MPI same-grid evaluators."""
++
++from types import SimpleNamespace
++
++import numpy as np
++from scipy.sparse.linalg import LinearOperator
++
++from .helpers import (
++    helmholtz_kernel,
++    modified_helmholtz_kernel,
++    numba_evaluate_local_interactions,
++    precompute_local_interaction_global_points,
++)
++
++
++def partition(count, size, rank):
++    return slice(rank * count // size, (rank + 1) * count // size)
++
++
++def near_correction(comm, grid, local_points, kernel, options):
++    owned = partition(grid.number_of_elements, comm.size, comm.rank)
++    nquad = local_points.shape[1]
++    points = slice(owned.start * nquad, owned.stop * nquad)
++    grid_data = grid.data("double")
++    global_points = precompute_local_interaction_global_points(grid_data, local_points)
++    evaluate = helmholtz_kernel if kernel == "helmholtz" else modified_helmholtz_kernel
++    dtype = np.dtype("float64")
++    result_type = np.dtype("complex128") if kernel == "helmholtz" else dtype
++
++    def apply(charges):
++        def local_action(values):
++            return numba_evaluate_local_interactions(
++                grid_data, global_points, values, evaluate, options, dtype, result_type,
++                owned.start, owned.stop,
++            ).reshape(-1, 4)
++
++        if kernel == "modified_helmholtz":
++            return local_action(charges.real) + 1j * local_action(charges.imag)
++        return local_action(charges)
++
++    return points, apply
++
++
++def local_singular_matrix(comm, operator):
++    from bempp_cl.core.singular_assembler import SingularAssembler
++
++    trial, test = operator.domain, operator.dual_to_range
++    owned = partition(test.grid.number_of_elements, comm.size, comm.rank)
++    assembler = SingularAssembler(trial, test, operator.parameters)
++    return assembler.assemble(
++        operator.descriptor, "numba", operator.descriptor.precision, target_slice=owned,
++    ).to_sparse()
++
++
++def partitioned_singular_descriptor(comm, operator):
++    """Keep Bempp's evaluator interface while summing shared test contributions."""
++    local = local_singular_matrix(comm, operator)
++
++    def apply(values):
++        partial = local @ values
++        total = np.empty_like(partial)
++        comm.Allreduce(partial, total)
++        return total
++
++    correction = LinearOperator(local.shape, matvec=apply, dtype=local.dtype)
++    weak = SimpleNamespace(to_sparse=lambda: correction)
++    return operator.descriptor._replace(singular_part=SimpleNamespace(weak_form=lambda: weak))
+--- a/bempp_cl/api/fmm/helpers.py
++++ b/bempp_cl/api/fmm/helpers.py
+@@ -252,6 +252,8 @@
+     kernel_parameters,
+     dtype,
+     result_type,
++    target_start=0,
++    target_stop=-1,
+ ):
+     """Get the local interaction matrix on the grid."""
+     nelements = grid_data.elements.shape[1]
+@@ -259,9 +261,12 @@
+     neighbor_indices = grid_data.element_neighbor_indices
+     neighbor_indexptr = grid_data.element_neighbor_indexptr
+ 
+-    result = _np.zeros(4 * npoints * nelements, dtype=result_type)
++    if target_stop < 0:
++        target_stop = nelements
++    result = _np.zeros(4 * npoints * (target_stop - target_start), dtype=result_type)
+ 
+-    for target_element in _numba.prange(nelements):
++    for offset in _numba.prange(target_stop - target_start):
++        target_element = target_start + offset
+         nneighbors = neighbor_indexptr[1 + target_element] - neighbor_indexptr[target_element]
+         source_elements = _np.sort(
+             neighbor_indices[neighbor_indexptr[target_element] : neighbor_indexptr[1 + target_element]]
+@@ -287,7 +292,7 @@
+                 for source_element_index in range(nneighbors):
+                     source_element = source_elements[source_element_index]
+                     for source_point_index in range(npoints):
+-                        result[4 * npoints * target_element + 4 * target_point_index + i] += (
++                        result[4 * npoints * offset + 4 * target_point_index + i] += (
+                             interactions[
+                                 4 * target_point_index * nneighbors * npoints
+                                 + 4 * source_element_index * npoints
+--- a/bempp_cl/core/singular_assembler.py
++++ b/bempp_cl/core/singular_assembler.py
+@@ -48,6 +48,7 @@
+             self.parameters,
+             operator_descriptor,
+             device_interface,
++            target_slice=kwargs.get("target_slice"),
+         )
+         global_rows = test_local2global[rows]
+         global_cols = trial_local2global[cols]
+@@ -74,7 +75,9 @@
+         return SparseDiscreteBoundaryOperator(mat)
+ 
+ 
+-def assemble_singular_part(domain, dual_to_range, parameters, operator_descriptor, device_interface):
++def assemble_singular_part(
++    domain, dual_to_range, parameters, operator_descriptor, device_interface, target_slice=None
++):
+     """Actually assemble the Numba kernel."""
+     from bempp_cl.api.utils.helpers import get_type
+     from bempp_cl.core.dispatcher import singular_assembler_dispatcher
+@@ -87,7 +90,11 @@
+     grid = domain.grid
+     order = parameters.quadrature.singular
+ 
+-    rule = _SingularQuadratureRuleInterfaceGalerkin(grid, order, dual_to_range.support, domain.support)
++    test_support = dual_to_range.support
++    if target_slice is not None:
++        test_support = _np.zeros_like(test_support)
++        test_support[target_slice] = dual_to_range.support[target_slice]
++    rule = _SingularQuadratureRuleInterfaceGalerkin(grid, order, test_support, domain.support)
+ 
+     number_of_test_shape_functions = dual_to_range.number_of_shape_functions
+     number_of_trial_shape_functions = domain.number_of_shape_functions
