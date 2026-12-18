@@ -379,4 +379,7 @@ pub enum SortKind {
 
     /// A variant of bucket sort
     Simplesort,
+
+    /// Balance occupied Morton subtrees rather than source point counts.
+    BalancedRoots,
 }

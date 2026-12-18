@@ -1,6 +1,7 @@
 [features]
 # Treat warnings as a build error.
 strict = []
+mpi-system-libffi = ["mpi", "dep:libffi"]
 mpi = ["dep:mpi", "dep:superslice", "dep:memoffset", "dep:mpi-sys", "rlst/mpi"]
 
 [package]
@@ -26,12 +27,13 @@ num = "0.4"
 rayon = "1.9"
 rand = "0.8.5"
 kifmm-fftw-sys = { path = "../fftw-sys" }
-green-kernels = { git = "https://github.com/skailasa/green-kernels" }
+green-kernels = { path = "../../green-kernels" }
 lazy_static = "1.4.0"
 num-complex = "0.4.5"
 mpi = { version = "0.8.*", optional = true, default-features = false, features = ["complex"] }
 
 mpi-sys = { version="0.2.2", optional=true }
+libffi = { version = "3", optional = true, features = ["system"] }
 memoffset = {version = "0.9.1", optional = true}
 pulp = "0.18.12"
 bytemuck = "1.16.0"
@@ -99,6 +101,10 @@ command = "mpirun -n {{NPROCESSES}}"
 
 [[example]]
 name = "mpi_test_fmm"
+required-features = ["mpi"]
+
+[[example]]
+name = "mpi_modified_helmholtz"
 required-features = ["mpi"]
 
 [package.metadata.example.mpi_test_fmm.templated-examples]

@@ -44,9 +44,10 @@ use crate::{
     BlasFieldTranslationIa, FftFieldTranslation, FmmSvdMode,
 };
 
-impl<Scalar> SourceToTargetTranslationMetadata
-    for KiFmmMulti<Scalar, Helmholtz3dKernel<Scalar>, FftFieldTranslation<Scalar>>
+impl<Scalar, Kernel> SourceToTargetTranslationMetadata
+    for KiFmmMulti<Scalar, Kernel, FftFieldTranslation<Scalar>>
 where
+    Kernel: crate::fmm::kernel::HelmholtzFamily<T = Scalar>,
     Scalar: RlstScalar<Complex = Scalar>
         + Default
         + AsComplex

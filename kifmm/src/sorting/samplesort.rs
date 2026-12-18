@@ -8,7 +8,7 @@ use mpi::{
     traits::{Communicator, CommunicatorCollectives, Equivalence},
     Count,
 };
-use rand::{thread_rng, Rng};
+use rand::{rngs::StdRng, thread_rng, Rng, SeedableRng};
 
 /// A sample sort implementation, the number of samples must be at most
 /// the size of the local array, and greater than 0.
@@ -46,7 +46,12 @@ where
         // 1. Collect k samples from each process onto all other processes
         let mut received_samples = vec![T::default(); n_samples * (size as usize)];
 
-        let mut rng = thread_rng();
+        let mut rng = match std::env::var("BEMPP_KIFMM_SAMPLE_SEED")
+            .ok().and_then(|s| s.parse::<u64>().ok())
+        {
+            Some(seed) => StdRng::seed_from_u64(seed.wrapping_add(communicator.rank() as u64)),
+            None => StdRng::from_rng(thread_rng()).unwrap(),
+        };
         let sample_idxs: Vec<usize> = (0..n_samples)
             .map(|_| rng.gen_range(0..array.len()))
             .collect();

@@ -1,5 +1,5 @@
 use green_kernels::{
-    helmholtz_3d::Helmholtz3dKernel, laplace_3d::Laplace3dKernel, traits::Kernel as KernelTrait,
+    laplace_3d::Laplace3dKernel, traits::Kernel as KernelTrait,
     types::GreenKernelEvalType,
 };
 use itertools::{izip, Itertools};
@@ -208,9 +208,11 @@ where
         }
 
         // Sort queries by destination rank
+        let mut charge_reply_to_tree = Vec::new();
         let queries = {
             let mut indices = (0..global_indices.len()).collect_vec();
             indices.sort_by_key(|&i| ranks[i]);
+            charge_reply_to_tree.extend_from_slice(&indices);
 
             let mut sorted_queries_ = Vec::with_capacity(global_indices.len());
             for i in indices {
@@ -447,7 +449,12 @@ where
         self.charge_index_pointer_sources = charge_index_pointer_sources;
         self.charge_index_pointer_targets = charge_index_pointer_targets;
         self.kernel_eval_size = kernel_eval_size;
-        self.charges = requested_queries;
+        assert_eq!(requested_queries.len(), charge_reply_to_tree.len());
+        self.charges = vec![Scalar::default(); charge_reply_to_tree.len()];
+        for (value, &tree_index) in requested_queries.into_iter().zip(&charge_reply_to_tree) {
+            self.charges[tree_index] = value;
+        }
+        self.charge_reply_to_tree = charge_reply_to_tree;
 
         // Can perform U list exchange now
         let (_, duration) = optionally_time(self.timed, || {
@@ -670,13 +677,14 @@ where
     }
 }
 
-impl<Scalar, FieldTranslation> MetadataAccess
-    for KiFmmMulti<Scalar, Helmholtz3dKernel<Scalar>, FieldTranslation>
+impl<Scalar, Kernel, FieldTranslation> MetadataAccess
+    for KiFmmMulti<Scalar, Kernel, FieldTranslation>
 where
     Scalar: RlstScalar<Complex = Scalar> + Default + Equivalence,
+    Kernel: crate::fmm::kernel::HelmholtzFamily<T = Scalar>,
     <Scalar as RlstScalar>::Real: RlstScalar + Default + Equivalence + Float,
     FieldTranslation: FieldTranslationTrait + Send + Sync + Default,
-    KiFmm<Scalar, Helmholtz3dKernel<Scalar>, FieldTranslation>: DataAccess<Scalar = Scalar, Tree = SingleNodeFmmTree<Scalar::Real>>
+    KiFmm<Scalar, Kernel, FieldTranslation>: DataAccess<Scalar = Scalar, Tree = SingleNodeFmmTree<Scalar::Real>>
         + SourceToTargetTranslationMetadata
         + SourceTranslationMetadata<Scalar>
         + TargetTranslationMetadata<Scalar>,

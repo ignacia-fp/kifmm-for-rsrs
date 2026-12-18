@@ -6,6 +6,257 @@ use num::traits::{FloatConst, One, Zero};
 use rayon::prelude::*;
 use rlst::RlstScalar;
 
+#[cfg(feature = "mpi")]
+mod mpi_ffi {
+    use super::{distributed_evaluator, ModifiedHelmholtzMpi};
+    use crate::traits::{
+        fmm::{ChargeHandler, DataAccessMulti, EvaluateMulti},
+        tree::MultiFmmTree,
+    };
+    use green_kernels::{helmholtz_3d::Helmholtz3dKernel, types::GreenKernelEvalType};
+    use mpi::raw::FromRaw;
+    use rlst::c64;
+    use std::{ffi::c_int, mem::MaybeUninit, ptr, slice};
+
+    type HelmholtzMpi =
+        crate::fmm::types::KiFmmMulti<c64, Helmholtz3dKernel<c64>, crate::FftFieldTranslation<c64>>;
+
+    /// Collectively construct a Helmholtz value-and-gradient point evaluator.
+    ///
+    /// # Safety
+    /// Same requirements as kifmm_yukawa_mpi_create.
+    #[no_mangle]
+    pub unsafe extern "C" fn kifmm_helmholtz_mpi_create(
+        comm: c_int,
+        sources: *const f64,
+        ns: usize,
+        targets: *const f64,
+        nt: usize,
+        kappa: f64,
+        order: usize,
+        local_depth: u64,
+        global_depth: u64,
+    ) -> *mut HelmholtzMpi {
+        let mut owned = MaybeUninit::uninit();
+        if mpi_sys::MPI_Comm_dup(mpi_sys::RSMPI_Comm_f2c(comm), owned.as_mut_ptr()) != 0 {
+            return ptr::null_mut();
+        }
+        let comm = mpi::topology::SimpleCommunicator::from_raw(owned.assume_init());
+        let sources = slice::from_raw_parts(sources, 3 * ns);
+        let targets = slice::from_raw_parts(targets, 3 * nt);
+        let charges = vec![c64::new(0.0, 0.0); ns];
+        let sort_kind = if std::env::var_os("BEMPP_KIFMM_BALANCE_ROOTS").is_some() {
+            crate::tree::types::SortKind::BalancedRoots
+        } else {
+            crate::tree::types::SortKind::Samplesort { n_samples: 64 }
+        };
+        let result = (|| {
+            crate::MultiNodeBuilder::new(false)
+                .tree(
+                    &comm,
+                    sources,
+                    targets,
+                    local_depth,
+                    global_depth,
+                    true,
+                    sort_kind,
+                )?
+                .parameters(
+                    &charges,
+                    &[order],
+                    Helmholtz3dKernel::new(kappa),
+                    GreenKernelEvalType::ValueDeriv,
+                    crate::FftFieldTranslation::new(None),
+                )?
+                .build()
+        })();
+        result
+            .map(|fmm| Box::into_raw(Box::new(fmm)))
+            .unwrap_or(ptr::null_mut())
+    }
+
+    /// # Safety
+    /// The evaluator and the charge buffer must be live.
+    #[no_mangle]
+    pub unsafe extern "C" fn kifmm_helmholtz_mpi_apply(
+        fmm: *mut HelmholtzMpi,
+        charges: *const c64,
+        count: usize,
+    ) -> c_int {
+        let fmm = &mut *fmm;
+        let charges = slice::from_raw_parts(charges, count);
+        if fmm
+            .attach_charges_unordered(charges)
+            .and_then(|_| fmm.evaluate())
+            .is_ok()
+        {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// # Safety
+    /// The evaluator and both output pointers must be valid.
+    #[no_mangle]
+    pub unsafe extern "C" fn kifmm_helmholtz_mpi_result(
+        fmm: *const HelmholtzMpi,
+        indices: *mut *const usize,
+        values: *mut *const c64,
+    ) -> usize {
+        let fmm = &*fmm;
+        let ids = &fmm.tree().target_tree().global_indices;
+        *indices = ids.as_ptr();
+        *values = fmm.potentials().unwrap().as_ptr();
+        ids.len()
+    }
+
+    /// # Safety
+    /// Pass a live handle from kifmm_helmholtz_mpi_create exactly once.
+    #[no_mangle]
+    pub unsafe extern "C" fn kifmm_helmholtz_mpi_destroy(fmm: *mut HelmholtzMpi) {
+        drop(Box::from_raw(fmm));
+    }
+
+    /// Collectively create an evaluator from a borrowed Fortran MPI handle.
+    ///
+    /// # Safety
+    /// The handle must identify a live intracommunicator. Points must be valid
+    /// double arrays of length 3 * count, with positive counts on every rank.
+    #[no_mangle]
+    pub unsafe extern "C" fn kifmm_yukawa_mpi_create(
+        comm: c_int,
+        sources: *const f64,
+        ns: usize,
+        targets: *const f64,
+        nt: usize,
+        omega: f64,
+        order: usize,
+        local_depth: u64,
+        global_depth: u64,
+    ) -> *mut ModifiedHelmholtzMpi {
+        let mut owned = MaybeUninit::uninit();
+        if mpi_sys::MPI_Comm_dup(mpi_sys::RSMPI_Comm_f2c(comm), owned.as_mut_ptr()) != 0 {
+            return ptr::null_mut();
+        }
+        let comm = mpi::topology::SimpleCommunicator::from_raw(owned.assume_init());
+        let sources = slice::from_raw_parts(sources, 3 * ns);
+        let targets = slice::from_raw_parts(targets, 3 * nt);
+        let charges = vec![c64::new(0.0, 0.0); ns];
+        distributed_evaluator(
+            &comm,
+            sources,
+            targets,
+            &charges,
+            omega,
+            order,
+            local_depth,
+            global_depth,
+        )
+        .map(|fmm| Box::into_raw(Box::new(fmm)))
+        .unwrap_or(ptr::null_mut())
+    }
+
+    /// Collectively evaluate the potentials for new charges in input order.
+    ///
+    /// # Safety
+    /// The evaluator must be live and charges must contain count complex values.
+    #[no_mangle]
+    pub unsafe extern "C" fn kifmm_yukawa_mpi_apply(
+        fmm: *mut ModifiedHelmholtzMpi,
+        charges: *const c64,
+        count: usize,
+    ) -> c_int {
+        let fmm = &mut *fmm;
+        let charges = slice::from_raw_parts(charges, count);
+        if fmm
+            .attach_charges_unordered(charges)
+            .and_then(|_| fmm.evaluate())
+            .is_ok()
+        {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// Expose borrowed results in target-tree order, valid until the next apply.
+    ///
+    /// # Safety
+    /// The evaluator and both output pointers must be valid.
+    #[no_mangle]
+    pub unsafe extern "C" fn kifmm_yukawa_mpi_result(
+        fmm: *const ModifiedHelmholtzMpi,
+        indices: *mut *const usize,
+        values: *mut *const c64,
+    ) -> usize {
+        let fmm = &*fmm;
+        let ids = &fmm.tree().target_tree().global_indices;
+        let potentials = fmm.potentials().unwrap();
+        *indices = ids.as_ptr();
+        *values = potentials.as_ptr();
+        ids.len()
+    }
+
+    /// Collectively destroy an evaluator before finalizing MPI.
+    ///
+    /// # Safety
+    /// Pass a live handle from kifmm_yukawa_mpi_create exactly once.
+    #[no_mangle]
+    pub unsafe extern "C" fn kifmm_yukawa_mpi_destroy(fmm: *mut ModifiedHelmholtzMpi) {
+        drop(Box::from_raw(fmm));
+    }
+}
+
+/// Distributed double-precision modified Helmholtz point evaluator.
+#[cfg(feature = "mpi")]
+pub type ModifiedHelmholtzMpi = crate::fmm::types::KiFmmMulti<
+    rlst::c64,
+    ModifiedHelmholtz3dComplexKernel<rlst::c64>,
+    crate::FftFieldTranslation<rlst::c64>,
+>;
+
+/// Build a collective value-only evaluator from each rank's input partitions.
+///
+/// Supply xyz triples and one complex charge per local source. Potentials
+/// follow the distributed target tree ordering, with global IDs available
+/// through the tree. Keep the communicator alive while using the evaluator.
+#[cfg(feature = "mpi")]
+#[allow(clippy::too_many_arguments)]
+pub fn distributed_evaluator(
+    comm: &mpi::topology::SimpleCommunicator,
+    sources: &[f64],
+    targets: &[f64],
+    charges: &[rlst::c64],
+    omega: f64,
+    order: usize,
+    local_depth: u64,
+    global_depth: u64,
+) -> Result<ModifiedHelmholtzMpi, Box<dyn std::error::Error>> {
+    use mpi::traits::Communicator;
+    if comm.size() < 2 {
+        return Err("The distributed evaluator requires at least two ranks. Use SingleNodeBuilder for one rank.".into());
+    }
+    Ok(crate::MultiNodeBuilder::new(false)
+        .tree(
+            comm,
+            sources,
+            targets,
+            local_depth,
+            global_depth,
+            true,
+            crate::tree::types::SortKind::Samplesort { n_samples: 64 },
+        )?
+        .parameters(
+            charges,
+            &[order],
+            ModifiedHelmholtz3dComplexKernel::new(omega),
+            GreenKernelEvalType::Value,
+            crate::FftFieldTranslation::new(None),
+        )?
+        .build()?)
+}
+
 fn check_dimensions_evaluate<K, T>(
     kernel: &K,
     eval_type: GreenKernelEvalType,

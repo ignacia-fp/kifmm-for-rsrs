@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use crate::{
     fmm::{
         constants::L2L_MAX_BLOCK_SIZE,
-        helpers::single_node::chunk_size,
         types::{FmmEvalType, KiFmmMulti},
     },
     traits::{
@@ -65,11 +64,7 @@ where
                         parent_locals.push(parent_local);
                     }
 
-                    let mut max_chunk_size = n_parents;
-                    if max_chunk_size > L2L_MAX_BLOCK_SIZE {
-                        max_chunk_size = L2L_MAX_BLOCK_SIZE
-                    }
-                    let chunk_size = chunk_size(n_parents, max_chunk_size);
+                    let chunk_size = L2L_MAX_BLOCK_SIZE;
 
                     let child_locals = &self.level_locals[level as usize];
 
@@ -77,17 +72,17 @@ where
                     let target_vec = &self.target_vec[operator_index];
 
                     parent_locals
-                        .par_chunks_exact(chunk_size)
-                        .zip(child_locals.par_chunks_exact(NSIBLINGS * chunk_size))
+                        .par_chunks(chunk_size)
+                        .zip(child_locals.par_chunks(NSIBLINGS * chunk_size))
                         .for_each(|(parent_local_pointer_chunk, child_local_pointers_chunk)| {
+                            let block_len = parent_local_pointer_chunk.len();
                             let mut parent_locals = rlst_dynamic_array2!(
                                 Scalar,
-                                [n_coeffs_equivalent_surface_parent, chunk_size]
+                                [n_coeffs_equivalent_surface_parent, block_len]
                             );
                             for (chunk_idx, parent_local_pointer) in parent_local_pointer_chunk
                                 .iter()
                                 .enumerate()
-                                .take(chunk_size)
                             {
                                 parent_locals.data_mut()[chunk_idx
                                     * n_coeffs_equivalent_surface_parent
@@ -104,7 +99,7 @@ where
                                 let tmp = empty_array::<Scalar, 2>()
                                     .simple_mult_into_resize(t.r(), parent_locals.r());
 
-                                for j in 0..chunk_size {
+                                for j in 0..block_len {
                                     let chunk_displacement = j * NSIBLINGS;
                                     let child_displacement = chunk_displacement + i;
                                     let child_local = unsafe {

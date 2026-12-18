@@ -1344,6 +1344,7 @@ where
     // TODO: Replaec with u64
     /// Store charge queries displacments to receive
     pub(crate) charge_receive_queries_displacements: Vec<Count>,
+    pub(crate) charge_reply_to_tree: Vec<usize>,
 }
 
 /// Specified owned range defined by owned roots of local trees at each rank.

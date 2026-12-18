@@ -69,6 +69,31 @@ where
         match sort_kind {
             SortKind::Hyksort { subcomm_size } => hyksort(&mut points, subcomm_size, communicator)?,
             SortKind::Samplesort { n_samples } => samplesort(&mut points, communicator, n_samples)?,
+            SortKind::BalancedRoots => {
+                let mut roots = MortonKey::root().descendants(global_depth).unwrap();
+                roots.sort();
+                let occupied: HashSet<_> = points.iter().map(|p| p.encoded_key).collect();
+                let local: Vec<i32> = roots.iter().map(|key| i32::from(occupied.contains(key))).collect();
+                let mut global = vec![0; local.len()];
+                communicator.all_reduce_into(
+                    &local[..], &mut global[..], mpi::collective::SystemOperation::max(),
+                );
+                let occupied: Vec<_> = roots.into_iter().zip(global)
+                    .filter_map(|(key, flag)| (flag != 0).then_some(key)).collect();
+                let ranks = communicator.size() as usize;
+                if occupied.len() < ranks {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput, "Fewer occupied subtrees than ranks",
+                    ));
+                }
+                let mut splitters: Vec<_> = (1..ranks).map(|rank| {
+                    let key = occupied[rank * occupied.len() / ranks];
+                    Point {
+                        coordinate: [T::zero(); 3], global_index: 0, encoded_key: key, base_key: key,
+                    }
+                }).collect();
+                simplesort(&mut points, communicator, &mut splitters)?;
+            }
             SortKind::Simplesort => {
                 let splitters = MortonKey::root().descendants(global_depth).unwrap();
                 let mut splitters = splitters

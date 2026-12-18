@@ -4,6 +4,27 @@ use rlst::RlstScalar;
 use crate::modified_helmholtz::ModifiedHelmholtz3dComplexKernel;
 use crate::traits::fmm::HomogenousKernel;
 
+#[cfg(feature = "mpi")]
+pub(crate) trait HelmholtzFamily:
+    green_kernels::traits::Kernel + HomogenousKernel + Default + Clone + Send + Sync
+{
+}
+
+#[cfg(feature = "mpi")]
+impl<T: RlstScalar<Complex = T>> HelmholtzFamily for Helmholtz3dKernel<T> where
+    Self: green_kernels::traits::Kernel<T = T> + Default + Clone + Send + Sync
+{
+}
+
+#[cfg(feature = "mpi")]
+impl<T: RlstScalar<Complex = T>> HelmholtzFamily for ModifiedHelmholtz3dComplexKernel<T>
+where
+    Self: green_kernels::traits::Kernel<T = T> + Default + Clone + Send + Sync,
+    T: Send + Sync,
+    T::Real: Send + Sync,
+{
+}
+
 impl<T> HomogenousKernel for Laplace3dKernel<T>
 where
     T: RlstScalar,

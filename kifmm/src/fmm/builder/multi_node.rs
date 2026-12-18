@@ -409,6 +409,7 @@ where
                 charge_send_queries_displacements: Vec::default(),
                 charge_receive_queries_counts: Vec::default(),
                 charge_receive_queries_displacements: Vec::default(),
+                charge_reply_to_tree: Vec::default(),
                 ghost_received_queries_charge: Vec::default(),
                 ghost_received_queries_charge_counts: Vec::default(),
                 ghost_received_queries_charge_displacements: Vec::default(),

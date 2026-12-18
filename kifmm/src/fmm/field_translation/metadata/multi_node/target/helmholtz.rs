@@ -1,5 +1,5 @@
 use green_kernels::{
-    helmholtz_3d::Helmholtz3dKernel, traits::Kernel as KernelTrait, types::GreenKernelEvalType,
+    types::GreenKernelEvalType,
 };
 use itertools::Itertools;
 use mpi::traits::{Communicator, Equivalence};
@@ -32,9 +32,10 @@ use crate::{
     },
 };
 
-impl<Scalar, FieldTranslation> TargetTranslationMetadata<Scalar>
-    for KiFmmMulti<Scalar, Helmholtz3dKernel<Scalar>, FieldTranslation>
+impl<Scalar, Kernel, FieldTranslation> TargetTranslationMetadata<Scalar>
+    for KiFmmMulti<Scalar, Kernel, FieldTranslation>
 where
+    Kernel: crate::fmm::kernel::HelmholtzFamily<T = Scalar>,
     // Scalar: RlstScalar<Complex = Scalar> + Default + Epsilon + MatrixSvd + Equivalence,
     // <Scalar as RlstScalar>::Real: Default + Sync + Send + Default + Equivalence + Float + Epsilon,
     Scalar: RlstScalar<Complex = Scalar>

@@ -175,7 +175,9 @@ where
                     .all_to_all_varcount_into(&partition_send, &mut partition_receive);
             }
 
-            self.charges = requested_queries;
+            for (value, &tree_index) in requested_queries.into_iter().zip(&self.charge_reply_to_tree) {
+                self.charges[tree_index] = value;
+            }
 
             // Setup data dependencies for U list
             self.u_list_exchange();
